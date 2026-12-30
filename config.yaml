@@ -1,0 +1,8 @@
+# medverify 默认配置（CLI 缺失 config.yaml 时使用内置默认值）。
+model: neuro-qwen:latest
+base_url: http://127.0.0.1:11434
+port: 8765
+num_ctx: 4096
+daily_call_cap: 1000
+data_dir: ./data
+db_path: medverify.db
