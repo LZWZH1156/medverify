@@ -90,6 +90,56 @@ def _make_index(store: Any):
 
 
 # ---------------------------------------------------------------------------
+# daily_call_cap 预算守卫
+# ---------------------------------------------------------------------------
+class BudgetExceededError(RuntimeError):
+    """当日 Ollama 调用已达 daily_call_cap 上限（超限时不执行 record）。"""
+
+
+def _cap_from_config(config: dict[str, Any]) -> int:
+    """从配置读取 daily_call_cap（非法值回退默认值；<= 0 表示禁用）。"""
+    try:
+        return int(config.get("daily_call_cap", DEFAULT_CONFIG["daily_call_cap"]))
+    except (TypeError, ValueError):
+        return int(DEFAULT_CONFIG["daily_call_cap"])
+
+
+class _BudgetedClient:
+    """包住真实 Ollama 客户端的预算守卫代理。"""
+
+    def __init__(self, client: Any, budget: Any) -> None:
+        self._client = client
+        self.budget = budget
+
+    def _gate(self) -> None:
+        if not self.budget.check():
+            raise BudgetExceededError(self.budget.exceeded_message())
+
+    def generate(self, *args: Any, **kwargs: Any) -> Any:
+        self._gate()
+        result = self._client.generate(*args, **kwargs)
+        self.budget.record()
+        return result
+
+    def chat(self, *args: Any, **kwargs: Any) -> Any:
+        self._gate()
+        result = self._client.chat(*args, **kwargs)
+        self.budget.record()
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        # health 等其余方法直接透传，不计入预算
+        return getattr(self._client, name)
+
+
+def _budgeted_client(config: dict[str, Any], store: Any, client: Any) -> _BudgetedClient:
+    """用当日 CallBudget 包住 client：每次 generate/chat 前 check、成功后 record。"""
+    from .budget import CallBudget  # 惰性导入
+
+    return _BudgetedClient(client, CallBudget(store, _cap_from_config(config)))
+
+
+# ---------------------------------------------------------------------------
 # doctor
 # ---------------------------------------------------------------------------
 def _check(name: str, ok: bool, detail: str = "") -> tuple[bool, str]:
@@ -101,7 +151,7 @@ def _check(name: str, ok: bool, detail: str = "") -> tuple[bool, str]:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """检查 Ollama health、模型、磁盘剩余、medeval 可导入、SQLite 可写。"""
+    """检查 Ollama health、模型、磁盘剩余、medeval 可导入、SQLite 可写与 daily_call_cap。"""
     config = load_config(getattr(args, "config", None))
     all_ok = True
 
@@ -173,6 +223,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 conn.close()
     except Exception as exc:  # noqa: BLE001
         all_ok &= _check("sqlite writable", False, f"{type(exc).__name__}: {exc}")[0]
+
+    # daily_call_cap 当日用量：已达上限仅 WARN，仍 exit 0
+    try:
+        store = _make_store(config)
+        try:
+            store.init_schema()
+            from .budget import CallBudget  # 惰性导入
+
+            budget = CallBudget(store, _cap_from_config(config))
+            if budget.disabled:
+                print(f"[PASS] daily_call_cap - disabled (cap={budget.cap})")
+            elif not budget.check():
+                print(f"[WARN] daily_call_cap - {budget.exceeded_message()} (used={budget.used()}/{budget.cap})")
+            else:
+                print(f"[PASS] daily_call_cap - used={budget.used()}/{budget.cap} (day={budget.day_key})")
+        finally:
+            store.close()
+    except Exception as exc:  # noqa: BLE001
+        all_ok &= _check("daily_call_cap", False, f"{type(exc).__name__}: {exc}")[0]
     return 0 if all_ok else 1
 
 
@@ -214,7 +283,8 @@ def _ask_once(config: dict[str, Any], question: str, k: int = 5) -> dict[str, An
     try:
         store.init_schema()
         index = _make_index(store)
-        return rag.answer_question(_make_client(config), index, question, k=k)
+        client = _budgeted_client(config, store, _make_client(config))
+        return rag.answer_question(client, index, question, k=k)
     finally:
         store.close()
 
@@ -222,7 +292,11 @@ def _ask_once(config: dict[str, Any], question: str, k: int = 5) -> dict[str, An
 def cmd_ask(args: argparse.Namespace) -> int:
     """检索回答并打印回答与引用。"""
     config = load_config(getattr(args, "config", None))
-    result = _ask_once(config, args.question, k=getattr(args, "k", 5) or 5)
+    try:
+        result = _ask_once(config, args.question, k=getattr(args, "k", 5) or 5)
+    except BudgetExceededError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(result.get("answer", ""))
     for cid in result.get("citations", []):
         print(f"[{cid}]")
@@ -241,7 +315,8 @@ def _verify_once(
     try:
         store.init_schema()
         index = _make_index(store)
-        return rag.verify_answer(_make_client(config), index, answer, k=k)
+        client = _budgeted_client(config, store, _make_client(config))
+        return rag.verify_answer(client, index, answer, k=k)
     finally:
         store.close()
 
@@ -249,15 +324,19 @@ def _verify_once(
 def cmd_verify(args: argparse.Namespace) -> int:
     """逐行读取 {question, answer} JSONL，逐条 verify 并写出 verdicts JSONL。"""
     config = load_config(getattr(args, "config", None))
-    with open(args.input, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            record = json.loads(line)
-            verdicts = _verify_once(config, str(record.get("answer", "")), k=5)
-            for verdict in verdicts:
-                print(json.dumps(verdict, ensure_ascii=False))
+    try:
+        with open(args.input, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                verdicts = _verify_once(config, str(record.get("answer", "")), k=5)
+                for verdict in verdicts:
+                    print(json.dumps(verdict, ensure_ascii=False))
+    except BudgetExceededError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -296,7 +375,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
     try:
         store.init_schema()
         index = _make_index(store)
-        client = _make_client(config)
+        client = _budgeted_client(config, store, _make_client(config))
         all_verdicts: list[dict[str, Any]] = []
         recalls: list[float] = []
         rows: list[str] = []
@@ -350,6 +429,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
             print(f"warning: record_run failed: {exc}", file=sys.stderr)
         print(f"report written: {report_path}")
         return 0
+    except BudgetExceededError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     finally:
         store.close()
 
@@ -362,7 +444,7 @@ def _serve_payload(config: dict[str, Any], store_factory: Callable[[], Any]) -> 
 
     def _build():
         store = store_factory()
-        return store, _make_index(store), _make_client(config)
+        return store, _make_index(store), _budgeted_client(config, store, _make_client(config))
 
     return {"build": _build}
 
@@ -417,6 +499,8 @@ def _make_handler(payload: dict[str, Any]):
                     close = getattr(store, "close", None)
                     if callable(close):
                         close()
+            except BudgetExceededError as exc:
+                self._send_json(429, {"ok": False, "error": str(exc)})
             except Exception as exc:  # noqa: BLE001 - HTTP 层只回 500
                 self._send_json(500, {"ok": False, "error": str(exc)})
 

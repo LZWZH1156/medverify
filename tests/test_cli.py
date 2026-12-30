@@ -57,3 +57,35 @@ def test_ingest_then_status(monkeypatch, tmp_path, capsys):
     assert code == 0
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["doc_ids"], payload
+
+
+def test_ask_exceeds_daily_call_cap(monkeypatch, tmp_path, capsys):
+    """超限时 ask 退出码非 0 且不调用模型（fake client 注入）。"""
+    from datetime import date
+
+    from medverify.store import Store
+
+    monkeypatch.setenv("MEDVERIFY_DATA", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("daily_call_cap: 1\n", encoding="utf-8")
+    store = Store(str(tmp_path / "medverify.db"))
+    store.init_schema()
+    doc_id = store.add_document("test", "v1", "hash-1")
+    store.add_chunks(doc_id, [{"chunk_id": "c1", "text": "阿司匹林是常用的解热镇痛药，用于缓解头痛和发热。", "seq": 0}])
+    store.cache_put(f"call_budget:{date.today().isoformat()}", "1")
+    store.close()
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, prompt, **kwargs):
+            self.calls.append(prompt)
+            return "阿司匹林可缓解头痛 [c1]。"
+
+    fake = FakeClient()
+    monkeypatch.setattr(cli, "_make_client", lambda config: fake)
+    code = _run_cli(["--config", str(cfg), "ask", "阿司匹林有什么用？"], monkeypatch, tmp_path)
+    assert code != 0
+    assert fake.calls == []
+    assert "daily_call_cap=1" in capsys.readouterr().err

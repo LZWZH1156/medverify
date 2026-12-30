@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # 惰性导入：避免包导入时触发 sqlite/ollama 等重依赖或未就绪模块的失败。
 
