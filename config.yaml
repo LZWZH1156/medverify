@@ -2,7 +2,16 @@
 model: neuro-qwen:latest
 base_url: http://127.0.0.1:11434
 port: 8765
-num_ctx: 4096
 daily_call_cap: 1000
 data_dir: ./data
 db_path: medverify.db
+# 分任务预算：generation 用于生成回答，verification 用于逐句核查。
+# 缺段或缺键时 CLI 回退内置默认值（generation 4096/512、verification 4096/256）。
+generation:
+  num_ctx: 4096
+  num_predict: 512
+  temperature: 0.0
+verification:
+  num_ctx: 4096
+  num_predict: 256
+  temperature: 0.0

@@ -27,12 +27,25 @@ class OllamaClient:
         base_url: str = "http://127.0.0.1:11434",
         model: str = "neuro-qwen:latest",
         timeout: float = 60,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        # 实例级默认预算：generate/chat 未显式传参时使用，仍未设则回退 4096/512。
+        self.num_ctx = num_ctx
+        self.num_predict = num_predict
         self._consecutive_failures = 0
         self._circuit_opened_at: float | None = None
+
+    def _resolve(self, value: int | None, instance_default: int | None, fallback: int) -> int:
+        """显式参数优先，其次实例级默认（num_ctx / num_predict），再回退原默认值。"""
+        if value is not None:
+            return value
+        if instance_default is not None:
+            return instance_default
+        return fallback
 
     # ---- 熔断状态 ----
     def _check_circuit(self) -> None:
@@ -76,12 +89,17 @@ class OllamaClient:
     def generate(
         self,
         prompt: str,
-        num_predict: int = 512,
+        num_predict: int | None = None,
         temperature: float = 0.0,
-        num_ctx: int = 4096,
+        num_ctx: int | None = None,
     ) -> str:
-        """POST /api/generate，返回响应中的 ``response`` 字段。"""
+        """POST /api/generate，返回响应中的 ``response`` 字段。
+
+        num_predict / num_ctx 未传时用实例级默认值，仍未设则用原默认值 512 / 4096。
+        """
         self._check_circuit()
+        num_predict = self._resolve(num_predict, self.num_predict, 512)
+        num_ctx = self._resolve(num_ctx, self.num_ctx, 4096)
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -116,12 +134,17 @@ class OllamaClient:
     def chat(
         self,
         messages: Sequence[dict[str, Any]],
-        num_predict: int = 512,
+        num_predict: int | None = None,
         temperature: float = 0.0,
-        num_ctx: int = 4096,
+        num_ctx: int | None = None,
     ) -> str:
-        """POST /api/chat，返回 ``message.content``。"""
+        """POST /api/chat，返回 ``message.content``。
+
+        num_predict / num_ctx 未传时用实例级默认值，仍未设则用原默认值 512 / 4096。
+        """
         self._check_circuit()
+        num_predict = self._resolve(num_predict, self.num_predict, 512)
+        num_ctx = self._resolve(num_ctx, self.num_ctx, 4096)
         payload = {
             "model": self.model,
             "messages": list(messages),

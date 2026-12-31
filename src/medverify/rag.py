@@ -33,9 +33,9 @@ class GenerateClient(Protocol):
     def generate(
         self,
         prompt: str,
-        num_predict: int = 512,
+        num_predict: int | None = None,
         temperature: float = 0.0,
-        num_ctx: int = 4096,
+        num_ctx: int | None = None,
     ) -> str: ...
 
 
@@ -168,8 +168,15 @@ def answer_question(
     index: SearchIndex,
     question: str,
     k: int = 5,
+    num_ctx: int = 4096,
+    num_predict: int = 512,
+    temperature: float = 0.0,
 ) -> dict[str, Any]:
-    """检索 top-k 证据并生成回答；无证据或最高分 <= 0 时直接拒答。"""
+    """检索 top-k 证据并生成回答；无证据或最高分 <= 0 时直接拒答。
+
+    num_ctx / num_predict / temperature 透传给 client.generate，
+    默认与原硬编码行为一致（4096 / 512 / 0.0）。
+    """
     results = index.search(question, k=k)
     if not results or results[0].get("score", 0.0) <= 0:
         return {
@@ -180,7 +187,9 @@ def answer_question(
     prompt = RAG_PROMPT.format(
         evidence=_format_evidence(results), question=question
     )
-    answer = client.generate(prompt)
+    answer = client.generate(
+        prompt, num_predict=num_predict, temperature=temperature, num_ctx=num_ctx
+    )
     citations = [
         str(r["chunk_id"]) for r in results if r.get("chunk_id") is not None
     ]
@@ -196,13 +205,22 @@ def verify_answer(
     index: SearchIndex,
     answer: str,
     k: int = 5,
+    num_ctx: int = 4096,
+    num_predict: int = 256,
+    temperature: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """逐句核查回答：检索证据、判定、解析 verdict，返回每条 claim 的判定。"""
+    """逐句核查回答：检索证据、判定、解析 verdict，返回每条 claim 的判定。
+
+    num_ctx / num_predict / temperature 透传给 client.generate，
+    默认与原硬编码行为一致（4096 / 256 / 0.0）。
+    """
     verdicts: list[dict[str, Any]] = []
     for claim in split_claims(answer):
         evidence = index.search(claim, k=k)
         prompt = build_verify_prompt(claim, evidence)
-        raw = client.generate(prompt, num_predict=256, temperature=0.0)
+        raw = client.generate(
+            prompt, num_predict=num_predict, temperature=temperature, num_ctx=num_ctx
+        )
         parsed = parse_verdict(raw)
         verdicts.append({
             "claim": claim,

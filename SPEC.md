@@ -30,10 +30,10 @@ class BM25Index(chunks: list[dict])：建倒排索引；search(query, k=5) -> li
 module 函数 build_index(chunks) -> BM25Index。
 
 ## ollama_client.py
-class OllamaClient(base_url='http://127.0.0.1:11434', model='neuro-qwen:latest', timeout=60)：
-  health() -> bool（GET /api/tags，200 且模型名在列表中）
-  generate(prompt, num_predict=512, temperature=0.0, num_ctx=4096) -> str：POST /api/generate，返回 response 字段；失败抛 OllamaError。
-  chat(messages, ...) -> str：POST /api/chat，返回 message.content。
+class OllamaClient(base_url='http://127.0.0.1:11434', model='neuro-qwen:latest', timeout=60, num_ctx=None, num_predict=None)：
+ health() -> bool（GET /api/tags，200 且模型名在列表中）
+  generate(prompt, num_predict=None, temperature=0.0, num_ctx=None) -> str：POST /api/generate，返回 response 字段；失败抛 OllamaError。num_predict/num_ctx 未传时用实例级默认值，仍未设则回退 512/4096。
+  chat(messages, ...) -> str：POST /api/chat，返回 message.content（同 generate 的实例默认回退规则）。
   熔断：连续 3 次失败后 30 秒内直接抛 OllamaError('circuit open')。
 class OllamaError(Exception)。只允许访问 base_url（默认回环），不做自动 pull。
 
@@ -45,8 +45,8 @@ build_verify_prompt(claim, evidence_chunks) -> str：构造判定提示，要求
 
 ## rag.py
 RAG_PROMPT 模板：要求仅依据证据回答，每句带 [chunk_id] 引用，证据不足输出「证据不足，无法回答」。
-answer_question(client, index, question, k=5) -> dict：检索 top-k，无结果或最高分<=0 时返回 {'answer':'证据不足，无法回答。','citations':[],'insufficient_evidence':True}；否则组装 prompt 调用 client.generate，返回 {'answer':..., 'citations':[chunk_id...], 'insufficient_evidence': False}。
-verify_answer(client, index, answer, k=5) -> list[dict]：split_claims 后逐条检索证据、build_verify_prompt、client.generate(num_predict=256, temperature=0.0)，parse_verdict，返回每条含 claim, verdict, evidence_chunk_ids, reason。
+answer_question(client, index, question, k=5, num_ctx=4096, num_predict=512, temperature=0.0) -> dict：检索 top-k，无结果或最高分<=0 时返回 {'answer':'证据不足，无法回答。','citations':[],'insufficient_evidence':True}；否则组装 prompt 调用 client.generate，预算参数透传，返回 {'answer':..., 'citations':[chunk_id...], 'insufficient_evidence': False}。
+verify_answer(client, index, answer, k=5, num_ctx=4096, num_predict=256, temperature=0.0) -> list[dict]：split_claims 后逐条检索证据、build_verify_prompt、client.generate 透传预算参数（不再硬编码 256/0.0），parse_verdict，返回每条含 claim, verdict, evidence_chunk_ids, reason。
 
 ## eval_adapter.py
 try import medeval；retrieval_eval(items) 调用 medeval.retrieval.evaluate_retrieval(items, ks=(1,3,5))，medeval 不可用时抛 RuntimeError('medeval not installed')；gsb_eval(pairs) 调用 medeval.gsb.gsb_summary(pairs)。verdict_stats(verdicts) -> dict：统计四类计数与可信度分 supported/total。
@@ -64,6 +64,6 @@ status：列出未完成 runs。默认数据目录：环境变量 MEDVERIFY_DATA
 __init__.py：__version__ = '0.1.0'，导出 Store, BM25Index, OllamaClient, answer_question, verify_answer。
 __main__.py：from .cli import main; main()。
 pyproject.toml：name medverify, version 0.1.0, requires-python >=3.11, dependencies pydantic, PyYAML, requests；[project.scripts] medverify = 'medeval.cli:main' 改为 medverify.cli:main；setuptools src 布局。
-config.yaml：model, base_url, port, num_ctx, daily_call_cap 等默认值。
+config.yaml：model, base_url, port, daily_call_cap 等顶层默认值；generation / verification 嵌套段分任务预算（generation num_ctx=4096/num_predict=512，verification num_ctx=4096/num_predict=256，temperature 均 0.0），缺段或缺键回退内置默认值。CLI ask/verify/batch/serve 构造 OllamaClient 时以 base_url 配置化并按段传入 num_ctx/num_predict，doctor 打印生效预算行。
 
 通用要求：所有模块写 docstring 与类型标注；不联网下载；不修改 medeval；每个 worker 在自己写作用域内写 tests/test_<模块>.py（pytest，可离线运行，不依赖真实 Ollama，用 fake client 注入）。

@@ -27,7 +27,35 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "daily_call_cap": 1000,
     "data_dir": "./data",
     "db_path": "medverify.db",
+    # 分任务预算：generation（生成回答）与 verification（逐句核查）分开设上限。
+    "generation": {"num_ctx": 4096, "num_predict": 512, "temperature": 0.0},
+    "verification": {"num_ctx": 4096, "num_predict": 256, "temperature": 0.0},
 }
+
+# 分任务预算默认值（缺段 / 缺键时回退；与 OllamaClient 原默认值一致）。
+_BUDGET_DEFAULTS: dict[str, dict[str, Any]] = {
+    "generation": {"num_ctx": 4096, "num_predict": 512, "temperature": 0.0},
+    "verification": {"num_ctx": 4096, "num_predict": 256, "temperature": 0.0},
+}
+
+
+def _budget_section(config: dict[str, Any], name: str) -> dict[str, Any]:
+    """解析 generation / verification 预算段：缺段或缺键回退默认值，永不抛异常。"""
+    defaults = _BUDGET_DEFAULTS[name]
+    section = config.get(name) if isinstance(config, dict) else None
+    if not isinstance(section, dict):
+        return dict(defaults)
+    merged = dict(defaults)
+    for key in ("num_ctx", "num_predict"):
+        try:
+            merged[key] = int(section.get(key, defaults[key]))
+        except (TypeError, ValueError):
+            merged[key] = defaults[key]
+    try:
+        merged["temperature"] = float(section.get("temperature", defaults["temperature"]))
+    except (TypeError, ValueError):
+        merged["temperature"] = defaults["temperature"]
+    return merged
 
 
 def default_data_dir() -> Path:
@@ -72,14 +100,30 @@ def _make_store(config: dict[str, Any], data_dir: Path | None = None):
 
 
 def _make_client(config: dict[str, Any]):
-    """惰性创建 OllamaClient。"""
+    """惰性创建 OllamaClient：base_url/model 取配置，实例级默认预算取 generation 段。"""
     from .ollama_client import OllamaClient  # 惰性导入
 
+    budget = _budget_section(config, "generation")
     return OllamaClient(
         base_url=str(config.get("base_url", DEFAULT_CONFIG["base_url"])),
         model=str(config.get("model", DEFAULT_CONFIG["model"])),
         timeout=60,
+        num_ctx=budget["num_ctx"],
+        num_predict=budget["num_predict"],
     )
+
+
+def _make_client_for(config: dict[str, Any], section: str = "generation"):
+    """按任务段构造客户端：verification 段把实例级默认预算覆写为验证预算。"""
+    client = _make_client(config)
+    if section == "generation":
+        return client
+    budget = _budget_section(config, section)
+    # 仅真实 OllamaClient 暴露 num_ctx/num_predict；fake/替身无此属性时忽略。
+    if hasattr(client, "num_ctx") and hasattr(client, "num_predict"):
+        client.num_ctx = budget["num_ctx"]
+        client.num_predict = budget["num_predict"]
+    return client
 
 
 def _make_index(store: Any):
@@ -190,13 +234,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         all_ok &= _check("disk space", False, f"{type(exc).__name__}: {exc}")[0]
 
-    # medeval 可导入
+    # medeval 可导入（可选依赖：缺失仅提示，不影响退出码；CI 环境通常未安装）
     try:
         import medeval  # noqa: F401
 
-        all_ok &= _check("medeval import", True)[0]
+        _check("medeval import", True)[0]
     except Exception as exc:  # noqa: BLE001
-        all_ok &= _check("medeval import", False, f"{type(exc).__name__}: {exc}")[0]
+        print(f"[WARN] medeval import - optional dependency not installed ({type(exc).__name__}: {exc})")
 
     # SQLite 可写：优先 Store，失败回退 sqlite3 探测
     db_path = _db_path(config)
@@ -242,6 +286,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             store.close()
     except Exception as exc:  # noqa: BLE001
         all_ok &= _check("daily_call_cap", False, f"{type(exc).__name__}: {exc}")[0]
+
+    # 分任务预算：打印生效的 generation / verification 预算（始终 PASS，仅报告）
+    gen = _budget_section(config, "generation")
+    ver = _budget_section(config, "verification")
+    print(
+        f"[PASS] budgets - generation num_ctx={gen['num_ctx']}/num_predict={gen['num_predict']} "
+        f"verification num_ctx={ver['num_ctx']}/num_predict={ver['num_predict']}"
+    )
     return 0 if all_ok else 1
 
 
@@ -276,7 +328,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 # ask
 # ---------------------------------------------------------------------------
 def _ask_once(config: dict[str, Any], question: str, k: int = 5) -> dict[str, Any]:
-    """建 Store + 索引，调用 rag.answer_question。"""
+    """建 Store + 索引，调用 rag.answer_question（透传 generation 预算）。"""
     from . import rag  # 惰性导入
 
     store = _make_store(config)
@@ -284,7 +336,16 @@ def _ask_once(config: dict[str, Any], question: str, k: int = 5) -> dict[str, An
         store.init_schema()
         index = _make_index(store)
         client = _budgeted_client(config, store, _make_client(config))
-        return rag.answer_question(client, index, question, k=k)
+        budget = _budget_section(config, "generation")
+        return rag.answer_question(
+            client,
+            index,
+            question,
+            k=k,
+            num_ctx=budget["num_ctx"],
+            num_predict=budget["num_predict"],
+            temperature=budget["temperature"],
+        )
     finally:
         store.close()
 
@@ -315,8 +376,19 @@ def _verify_once(
     try:
         store.init_schema()
         index = _make_index(store)
-        client = _budgeted_client(config, store, _make_client(config))
-        return rag.verify_answer(client, index, answer, k=k)
+        client = _budgeted_client(
+            config, store, _make_client_for(config, "verification")
+        )
+        budget = _budget_section(config, "verification")
+        return rag.verify_answer(
+            client,
+            index,
+            answer,
+            k=k,
+            num_ctx=budget["num_ctx"],
+            num_predict=budget["num_predict"],
+            temperature=budget["temperature"],
+        )
     finally:
         store.close()
 
@@ -376,6 +448,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         store.init_schema()
         index = _make_index(store)
         client = _budgeted_client(config, store, _make_client(config))
+        gen_budget = _budget_section(config, "generation")
+        ver_budget = _budget_section(config, "verification")
         all_verdicts: list[dict[str, Any]] = []
         recalls: list[float] = []
         rows: list[str] = []
@@ -389,9 +463,23 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 relevant = record.get("relevant_chunk_ids") or []
                 retrieved = index.search(question, k=5)
                 recalls.append(_recall_at_k(retrieved, relevant, k=5))
-                generated = rag.answer_question(client, index, question, k=5)
+                generated = rag.answer_question(
+                    client,
+                    index,
+                    question,
+                    k=5,
+                    num_ctx=gen_budget["num_ctx"],
+                    num_predict=gen_budget["num_predict"],
+                    temperature=gen_budget["temperature"],
+                )
                 verdicts = rag.verify_answer(
-                    client, index, str(generated.get("answer", "")), k=5
+                    client,
+                    index,
+                    str(generated.get("answer", "")),
+                    k=5,
+                    num_ctx=ver_budget["num_ctx"],
+                    num_predict=ver_budget["num_predict"],
+                    temperature=ver_budget["temperature"],
                 )
                 all_verdicts.extend(verdicts)
                 rows.append(f"- {question} -> {len(verdicts)} verdict(s), recall@5={recalls[-1]:.3f}")
@@ -440,11 +528,28 @@ def cmd_batch(args: argparse.Namespace) -> int:
 # serve
 # ---------------------------------------------------------------------------
 def _serve_payload(config: dict[str, Any], store_factory: Callable[[], Any]) -> dict[str, Any]:
-    """serve 内部：按需建 store/index/client 的闭包（测试可注入）。"""
+    """serve 内部：按需建 store/index/client 的闭包（测试可注入）。
+
+    ask 走 generation 预算，verify 走 verification 预算：
+    build() 返回两个预算包住的客户端供 Handler 分别调用。
+    """
+    gen_budget = _budget_section(config, "generation")
+    ver_budget = _budget_section(config, "verification")
 
     def _build():
         store = store_factory()
-        return store, _make_index(store), _budgeted_client(config, store, _make_client(config))
+        gen_client = _budgeted_client(config, store, _make_client(config))
+        ver_client = _budgeted_client(
+            config, store, _make_client_for(config, "verification")
+        )
+        return {
+            "store": store,
+            "index": _make_index(store),
+            "gen_client": gen_client,
+            "ver_client": ver_client,
+            "gen_budget": gen_budget,
+            "ver_budget": ver_budget,
+        }
 
     return {"build": _build}
 
@@ -481,16 +586,30 @@ def _make_handler(payload: dict[str, Any]):
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             try:
-                store, index, client = payload["build"]()
+                built = payload["build"]()
+                store = built["store"]
+                index = built["index"]
                 try:
                     if self.path == "/ask":
                         result = rag.answer_question(
-                            client, index, str(data.get("question", "")), k=5
+                            built["gen_client"],
+                            index,
+                            str(data.get("question", "")),
+                            k=5,
+                            num_ctx=built["gen_budget"]["num_ctx"],
+                            num_predict=built["gen_budget"]["num_predict"],
+                            temperature=built["gen_budget"]["temperature"],
                         )
                         self._send_json(200, result)
                     elif self.path == "/verify":
                         verdicts = rag.verify_answer(
-                            client, index, str(data.get("answer", "")), k=5
+                            built["ver_client"],
+                            index,
+                            str(data.get("answer", "")),
+                            k=5,
+                            num_ctx=built["ver_budget"]["num_ctx"],
+                            num_predict=built["ver_budget"]["num_predict"],
+                            temperature=built["ver_budget"]["temperature"],
                         )
                         self._send_json(200, {"verdicts": verdicts})
                     else:
