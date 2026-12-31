@@ -18,7 +18,7 @@
 
 ## v0.2 地基（下一轮起，夜班功能轮自动推进）
 
-- [ ] num_ctx / num_predict 分任务预算 + base_url 配置化（生成与验证分开设上下文/生成上限；Ollama 地址走 config.yaml 不硬编码）——所有后续实验的可比基线
+- [x] num_ctx / num_predict 分任务预算 + base_url 配置化（生成与验证分开设上下文/生成上限；Ollama 地址走 config.yaml 不硬编码）——所有后续实验的可比基线（已交付 `f025985`，129 passed，CI 绿）
 - [ ] 增量索引（sha256 复用）：文档未变时跳过重切与重算
 - [ ] 验证层评测：四态混淆矩阵 + 裁判校准集（golden 增人工四态金标；报告混淆矩阵、逐类 F1、证据顺序交换一致性；batch 从单一 Recall@5 升级为「检索指标 + 判定指标」双层）
 - [ ] 忠实度三联指标：Context Precision / Faithfulness / Answer Relevance（纯聚合 golden 的 relevant_chunk_ids + verify 四态，无需新模型）
